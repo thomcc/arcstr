@@ -92,37 +92,23 @@ fn to_idx(i: usize) -> Idx {
 fn index_overflow(i: usize) -> ! {
     panic!("The index {} is too large for arcstr::Substr (enable the `substr-usize-indices` feature in `arcstr` if you need this)", i);
 }
-#[cold]
-#[inline(never)]
-fn bad_substr_idx(s: &ArcStr, i: usize, e: usize) -> ! {
-    assert!(i <= e, "Bad substr range: start {} must be <= end {}", i, e);
-    let max = if cfg!(all(
-        target_pointer_width = "64",
-        not(feature = "substr-usize-indices")
-    )) {
-        u32::MAX as usize
-    } else {
-        usize::MAX
+
+#[inline]
+fn checked_range(s: &str, range: impl RangeBounds<usize>) -> Range<usize> {
+    use core::ops::Bound;
+    let begin = match range.start_bound() {
+        Bound::Included(&n) => n,
+        Bound::Excluded(&n) => n.checked_add(1).expect("substr start overflow"),
+        Bound::Unbounded => 0,
     };
-    let len = s.len().min(max);
-    assert!(
-        e <= len,
-        "Bad substr range: end {} must be <= string length/index max size {}",
-        e,
-        len
-    );
-    assert!(
-        s.is_char_boundary(i) && s.is_char_boundary(e),
-        "Bad substr range: start and end must be on char boundaries"
-    );
-    unreachable!(
-        "[arcstr bug]: should have failed one of the above tests: \
-                  please report me. debugging info: b={}, e={}, l={}, max={:#x}",
-        i,
-        e,
-        s.len(),
-        max
-    );
+    let end = match range.end_bound() {
+        Bound::Included(&n) => n.checked_add(1).expect("substr end overflow"),
+        Bound::Excluded(&n) => n,
+        Bound::Unbounded => s.len(),
+    };
+    // Check ordering, bounds and UTF-8 boundaries relative to the current view.
+    let _ = &s[begin..end];
+    begin..end
 }
 
 impl Substr {
@@ -159,21 +145,8 @@ impl Substr {
 
     #[inline]
     pub(crate) fn from_parts(a: &ArcStr, range: impl RangeBounds<usize>) -> Self {
-        use core::ops::Bound;
-        let begin = match range.start_bound() {
-            Bound::Included(&n) => n,
-            Bound::Excluded(&n) => n + 1,
-            Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            Bound::Included(&n) => n + 1,
-            Bound::Excluded(&n) => n,
-            Bound::Unbounded => a.len(),
-        };
-        let _ = &a.as_str()[begin..end];
-
-        Self(ArcStr::clone(a), to_idx(begin), to_idx(end))
+        let range = checked_range(a.as_str(), range);
+        Self(ArcStr::clone(a), to_idx(range.start), to_idx(range.end))
     }
 
     /// Extract a substr of this substr.
@@ -199,35 +172,15 @@ impl Substr {
     ///   `self.get(start..end).is_some()` if needed.
     #[inline]
     pub fn substr(&self, range: impl RangeBounds<usize>) -> Self {
-        use core::ops::Bound;
-        let my_end = self.2 as usize;
-
-        let begin = match range.start_bound() {
-            Bound::Included(&n) => n,
-            Bound::Excluded(&n) => n + 1,
-            Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            Bound::Included(&n) => n + 1,
-            Bound::Excluded(&n) => n,
-            Bound::Unbounded => self.len(),
-        };
-        let new_begin = self.1 as usize + begin;
-        let new_end = self.1 as usize + end;
-        // let _ = &self.0.as_str()[new_begin..new_end];
-        if begin > end
-            || end > my_end
-            || !self.0.is_char_boundary(new_begin)
-            || !self.0.is_char_boundary(new_end)
-        {
-            bad_substr_idx(&self.0, new_begin, new_end);
-        }
-        debug_assert!(self.0.get(new_begin..new_end).is_some());
-
-        debug_assert!(new_begin <= (Idx::MAX as usize) && new_end <= (Idx::MAX as usize));
-
-        Self(ArcStr::clone(&self.0), new_begin as Idx, new_end as Idx)
+        let range = checked_range(self.as_str(), range);
+        // Both offsets are at most self.len(), so adding the start cannot
+        // exceed the parent-relative end already stored in self.2.
+        let base = self.1 as usize;
+        Self(
+            ArcStr::clone(&self.0),
+            to_idx(base + range.start),
+            to_idx(base + range.end),
+        )
     }
 
     /// Extract a string slice containing our data.

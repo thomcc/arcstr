@@ -29,6 +29,27 @@ fn double_substr() {
 }
 
 #[test]
+#[should_panic]
+fn nested_range_past_substr_end() {
+    let s = ArcStr::from("abcdef").substr(1..3);
+    let _ = s.substr(..3);
+}
+
+#[test]
+#[should_panic]
+fn included_end_overflow() {
+    let _ = ArcStr::from("abc").substr(..=usize::MAX);
+}
+
+#[test]
+#[should_panic]
+fn nested_excluded_start_overflow() {
+    use core::ops::Bound::{Excluded, Unbounded};
+    let s = ArcStr::from("abc").substr(1..);
+    let _ = s.substr((Excluded(usize::MAX), Unbounded));
+}
+
+#[test]
 fn single_substr() {
     let s = ArcStr::from("barbaz");
     assert_eq!(s.substr(1..5), "arba");
