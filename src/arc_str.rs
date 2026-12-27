@@ -566,34 +566,21 @@ impl ArcStr {
     /// ```
     #[inline]
     pub fn leak(&self) -> &'static str {
-        if Self::has_static_lenflag(self) {
+        if Self::is_static(self) {
             return unsafe { Self::to_static_unchecked(self) };
         }
-        let is_static_count = unsafe {
-            // Not sure about ordering, maybe relaxed would be fine.
-            Self::load_count_flag_raw(self, Ordering::Acquire)
-        };
-        if is_static_count.flag_part() {
-            return unsafe { Self::to_static_unchecked(self) };
+        // A single ArcStr can itself be shared by several threads. Even
+        // when the strong count is one, keep len_flag immutable and only
+        // update the static bit in the atomic count.
+        let flag_bit = PackedFlagUint::new_raw(true, 0).encoded_value();
+        // SAFETY: The static length flag check above excludes read-only data.
+        unsafe {
+            (*self.0.as_ptr())
+                .count_flag
+                .fetch_or(flag_bit, Ordering::Release);
         }
-        unsafe { Self::become_static(self, is_static_count.uint_part() == 1) };
         debug_assert!(Self::is_static(self));
         unsafe { Self::to_static_unchecked(self) }
-    }
-
-    unsafe fn become_static(this: &Self, is_unique: bool) {
-        if is_unique {
-            core::ptr::addr_of_mut!((*this.0.as_ptr()).count_flag).write(AtomicUsize::new(
-                PackedFlagUint::new_raw(true, 1).encoded_value(),
-            ));
-            let lenp = core::ptr::addr_of_mut!((*this.0.as_ptr()).len_flag);
-            debug_assert!(!lenp.read().flag_part());
-            lenp.write(lenp.read().with_flag(true));
-        } else {
-            let flag_bit = PackedFlagUint::new_raw(true, 0).encoded_value();
-            let atomic_count_flag = &*core::ptr::addr_of!((*this.0.as_ptr()).count_flag);
-            atomic_count_flag.fetch_or(flag_bit, Ordering::Release);
-        }
     }
 
     #[inline]
@@ -1167,12 +1154,6 @@ impl PackedFlagUint {
     const fn encoded_value(self) -> usize {
         self.0
     }
-
-    #[inline(always)]
-    #[must_use]
-    const fn with_flag(self, v: bool) -> Self {
-        Self(v as usize | self.0)
-    }
 }
 
 const EMPTY: ArcStr = literal!("");
@@ -1676,6 +1657,20 @@ mod loomtest {
 
             t1.join().unwrap();
             t2.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn leak_shared_handle() {
+        loom::model(|| {
+            let s = Arc::new(ArcStr::from("foo"));
+            let other = s.clone();
+            let t = thread::spawn(move || other.leak());
+            assert_eq!(s.len(), 3);
+            assert_eq!(s.leak(), "foo");
+            assert_eq!(t.join().unwrap(), "foo");
+            assert!(!ArcStr::has_static_lenflag(&s));
+            assert!(ArcStr::is_static(&s));
         });
     }
 
